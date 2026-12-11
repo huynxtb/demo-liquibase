@@ -2,11 +2,11 @@ name: Run migration (reusable)
 
 # Reusable job: runs Liquibase against ONE GitHub Environment (dev | uat | prd).
 # Called by migrate.yml. Connection details come from the GitHub Environment:
-#   vars.LIQUIBASE_COMMAND_URL        -> jdbc:mysql://<host>:3306/demoDev / demoUat / demoProd
+#   vars.LIQUIBASE_COMMAND_URL        -> jdbc:sqlserver://<host>:1433;databaseName=demoDev (or demoUat / demoProd)
 #   vars.LIQUIBASE_COMMAND_USERNAME   -> migration user
 #   secrets.LIQUIBASE_COMMAND_PASSWORD
-# In MySQL a schema is a database, so the environment is fully selected by the
-# URL. Nothing environment-specific is hardcoded in this file.
+# The database is selected by the JDBC URL. Nothing environment-specific is
+# hardcoded in this file.
 
 on:
   workflow_call:
@@ -20,6 +20,11 @@ on:
         required: false
         type: string
         default: ""
+      rollback_count:
+        description: "Roll back the N most recent changesets (no tag needed). Mutually exclusive with rollback_tag."
+        required: false
+        type: string
+        default: ""
       runner:
         description: "Runner label. GitHub-hosted by default; the database must be reachable from it."
         required: false
@@ -29,11 +34,10 @@ on:
 env:
   LIQUIBASE_VERSION: "4.33.0"
   JAVA_VERSION: "17"
-  MYSQL_CONNECTOR_VERSION: "9.7.0"
 
 jobs:
   liquibase:
-    name: ${{ inputs.rollback_tag != '' && 'Rollback' || 'Update' }} ${{ inputs.environment }}
+    name: ${{ (inputs.rollback_tag != '' || inputs.rollback_count != '') && 'Rollback' || 'Update' }} ${{ inputs.environment }}
     runs-on: ${{ inputs.runner }}
     environment: ${{ inputs.environment }}
     env:
@@ -42,6 +46,7 @@ jobs:
       LIQUIBASE_COMMAND_USERNAME: ${{ vars.LIQUIBASE_COMMAND_USERNAME }}
       LIQUIBASE_COMMAND_PASSWORD: ${{ secrets.LIQUIBASE_COMMAND_PASSWORD }}
       ROLLBACK_TAG: ${{ inputs.rollback_tag }}
+      ROLLBACK_COUNT: ${{ inputs.rollback_count }}
     steps:
       - name: Check environment configuration
         run: |
@@ -57,6 +62,19 @@ jobs:
             fi
           done
           [ "$missing" -eq 0 ]
+          if [ -n "$ROLLBACK_TAG" ] && [ -n "$ROLLBACK_COUNT" ]; then
+            echo "::error::Set either rollback_tag or rollback_count, not both"; exit 1
+          fi
+          if [ -n "$ROLLBACK_COUNT" ] && ! [ "$ROLLBACK_COUNT" -gt 0 ] 2>/dev/null; then
+            echo "::error::rollback_count must be a positive integer, got '$ROLLBACK_COUNT'"; exit 1
+          fi
+          # Production: rollback is an emergency path only. rollback_count is
+          # too easy to get wrong (a typo undoes the wrong number of releases),
+          # so prd accepts rollback_tag only. Prefer fixing forward with a new
+          # release, see README "Rollback on production".
+          if [ "${{ inputs.environment }}" = "prd" ] && [ -n "$ROLLBACK_COUNT" ]; then
+            echo "::error::rollback_count is not allowed on prd. Use rollback_tag (explicit release) or fix forward with a new release."; exit 1
+          fi
           echo "Environment ${{ inputs.environment }} -> ${LIQUIBASE_COMMAND_URL%%\?*}"
 
       - name: Checkout
@@ -74,12 +92,6 @@ jobs:
           version: ${{ env.LIQUIBASE_VERSION }}
           edition: oss
 
-      - name: Add MySQL JDBC driver
-        run: |
-          jar="$RUNNER_TEMP/mysql-connector-j-${MYSQL_CONNECTOR_VERSION}.jar"
-          curl -fsSL -o "$jar" "https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/${MYSQL_CONNECTOR_VERSION}/mysql-connector-j-${MYSQL_CONNECTOR_VERSION}.jar"
-          echo "LIQUIBASE_CLASSPATH=$jar" >> "$GITHUB_ENV"
-
       - name: Validate changelog
         run: liquibase validate
 
@@ -88,14 +100,52 @@ jobs:
 
       # ---------------------------------------------------------------- update
       - name: Preview SQL (update)
-        if: inputs.rollback_tag == ''
+        if: inputs.rollback_tag == '' && inputs.rollback_count == ''
         run: liquibase update-sql
 
       - name: Apply update
-        if: inputs.rollback_tag == ''
+        if: inputs.rollback_tag == '' && inputs.rollback_count == ''
         run: liquibase update
 
-      # -------------------------------------------------------------- rollback
+      # ------------------------------------------------- backup before rollback
+      # Rollback SQL can drop tables and the data in them. Dump the whole
+      # database first as a BACPAC artifact so it can be imported again if the
+      # rollback turns out to be a mistake.
+      - name: Backup database before rollback
+        if: inputs.rollback_tag != '' || inputs.rollback_count != ''
+        run: |
+          # jdbc:sqlserver://host[,port];databaseName=db;... -> host, port, db
+          rest="${LIQUIBASE_COMMAND_URL#jdbc:sqlserver://}"
+          server="${rest%%;*}"
+          host="${server%%,*}"
+          port="${server#*,}"; [ "$port" = "$server" ] && port=1433
+          db="$(printf '%s' "$rest" | sed -n 's/.*;databaseName=\([^;]*\).*/\1/ip')"
+          if [ -z "$db" ]; then echo "::error::LIQUIBASE_COMMAND_URL must include databaseName"; exit 1; fi
+          stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+          file="backup-${{ inputs.environment }}-${db}-${stamp}.bacpac"
+          escaped_password="$(printf '%s' "$LIQUIBASE_COMMAND_PASSWORD" | sed "s/'/''/g")"
+          sudo apt-get update
+          sudo apt-get install -y libunwind8
+          curl -fsSL https://aka.ms/sqlpackage-linux -o "$RUNNER_TEMP/sqlpackage.zip"
+          mkdir -p "$RUNNER_TEMP/sqlpackage"
+          unzip -q "$RUNNER_TEMP/sqlpackage.zip" -d "$RUNNER_TEMP/sqlpackage"
+          chmod +x "$RUNNER_TEMP/sqlpackage/sqlpackage"
+          "$RUNNER_TEMP/sqlpackage/sqlpackage" /Action:Export \
+            /SourceConnectionString:"Server=tcp:${host},${port};Initial Catalog=${db};User ID=${LIQUIBASE_COMMAND_USERNAME};Password='${escaped_password}';Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;" \
+            /TargetFile:"$file"
+          ls -lh "$file"
+          echo "BACKUP_FILE=$file" >> "$GITHUB_ENV"
+
+      - name: Upload backup artifact
+        if: inputs.rollback_tag != '' || inputs.rollback_count != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BACKUP_FILE }}
+          path: ${{ env.BACKUP_FILE }}
+          retention-days: 30
+          if-no-files-found: error
+
+      # ------------------------------------------------------- rollback to tag
       - name: Preview SQL (rollback to ${{ inputs.rollback_tag }})
         if: inputs.rollback_tag != ''
         run: liquibase rollback-sql --tag="${ROLLBACK_TAG}"
@@ -103,6 +153,15 @@ jobs:
       - name: Apply rollback to ${{ inputs.rollback_tag }}
         if: inputs.rollback_tag != ''
         run: liquibase rollback --tag="${ROLLBACK_TAG}"
+
+      # ---------------------------------------------------- rollback by count
+      - name: Preview SQL (rollback last ${{ inputs.rollback_count }} changesets)
+        if: inputs.rollback_count != ''
+        run: liquibase rollback-count-sql --count="${ROLLBACK_COUNT}"
+
+      - name: Apply rollback of last ${{ inputs.rollback_count }} changesets
+        if: inputs.rollback_count != ''
+        run: liquibase rollback-count --count="${ROLLBACK_COUNT}"
 
       - name: Show history
         run: liquibase history

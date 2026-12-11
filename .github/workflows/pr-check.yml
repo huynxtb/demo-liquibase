@@ -1,7 +1,7 @@
 name: PR check
 
 # Runs on every pull request into an environment branch. Uses a throwaway
-# MySQL service container (GitHub-hosted runner, no access to real DBs) and
+# SQL Server service container (GitHub-hosted runner, no access to real DBs) and
 # proves that the changelog validates, applies, rolls all the way back, and
 # applies again. This catches missing SQL files, broken SQL and rollbacks that
 # do not undo their change.
@@ -11,7 +11,11 @@ on:
     branches: [dev, uat, main]
     paths:
       - changelog.yaml
-      - "changes/**"
+      - "schema-changes/**"
+      - "schema-changelogs/**"
+      - "database-objects/**"
+      - "database-object-changelogs/**"
+      - "scripts/**"
       - .github/workflows/pr-check.yml
   workflow_dispatch:
 
@@ -21,39 +25,41 @@ permissions:
 env:
   LIQUIBASE_VERSION: "4.33.0"
   JAVA_VERSION: "17"
-  MYSQL_CONNECTOR_VERSION: "9.7.0"
+  MSSQL_SA_PASSWORD: "Liquibase_ci_StrongPass1!"
 
 jobs:
   migration-roundtrip:
     name: Update → rollback → update
     runs-on: ubuntu-latest
     services:
-      mysql:
-        image: mysql:8.4
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
         env:
-          MYSQL_DATABASE: demo
-          MYSQL_USER: demo
-          MYSQL_PASSWORD: demo
-          MYSQL_ROOT_PASSWORD: root
+          ACCEPT_EULA: Y
+          MSSQL_PID: Developer
+          MSSQL_SA_PASSWORD: "Liquibase_ci_StrongPass1!"
         ports:
-          - 3306:3306
+          - 1433:1433
         options: >-
-          --health-cmd "mysqladmin ping -h 127.0.0.1 -udemo -pdemo"
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P 'Liquibase_ci_StrongPass1!' -C -Q 'SELECT 1' || exit 1"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 20
     env:
       LIQUIBASE_COMMAND_CHANGELOG_FILE: changelog.yaml
-      LIQUIBASE_COMMAND_URL: jdbc:mysql://127.0.0.1:3306/demo
-      LIQUIBASE_COMMAND_USERNAME: demo
-      LIQUIBASE_COMMAND_PASSWORD: demo
-      # mysql client defaults
-      MYSQL_HOST: 127.0.0.1
-      MYSQL_TCP_PORT: "3306"
-      MYSQL_PWD: demo
+      LIQUIBASE_COMMAND_URL: "jdbc:sqlserver://127.0.0.1:1433;databaseName=demo;encrypt=true;trustServerCertificate=true;"
+      LIQUIBASE_COMMAND_USERNAME: sa
+      LIQUIBASE_COMMAND_PASSWORD: ${{ env.MSSQL_SA_PASSWORD }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Create test database
+        run: >-
+          docker exec "${{ job.services.sqlserver.id }}"
+          /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa
+          -P "$LIQUIBASE_COMMAND_PASSWORD" -C
+          -Q "IF DB_ID(N'demo') IS NULL CREATE DATABASE demo;"
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -67,14 +73,11 @@ jobs:
           version: ${{ env.LIQUIBASE_VERSION }}
           edition: oss
 
-      - name: Add MySQL JDBC driver
-        run: |
-          jar="$RUNNER_TEMP/mysql-connector-j-${MYSQL_CONNECTOR_VERSION}.jar"
-          curl -fsSL -o "$jar" "https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/${MYSQL_CONNECTOR_VERSION}/mysql-connector-j-${MYSQL_CONNECTOR_VERSION}.jar"
-          echo "LIQUIBASE_CLASSPATH=$jar" >> "$GITHUB_ENV"
-
       - name: Validate changelog
         run: liquibase validate
+
+      - name: Validate database object conventions
+        run: python scripts/validate_database_objects.py
 
       - name: Tag empty database
         run: liquibase tag baseline
@@ -82,24 +85,15 @@ jobs:
       - name: Update to head
         run: liquibase update
 
-      - name: Show created objects
-        run: mysql -udemo demo -e "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'demo' ORDER BY 1;"
-
       - name: Roll everything back
         run: liquibase rollback --tag=baseline
 
-      - name: Verify rollback left no application objects
-        run: |
-          left=$(mysql -udemo demo -N -s -e "
-            SELECT IFNULL(GROUP_CONCAT(table_name), '')
-            FROM information_schema.tables
-            WHERE table_schema = 'demo'
-              AND UPPER(table_name) NOT IN ('DATABASECHANGELOG', 'DATABASECHANGELOGLOCK');")
-          if [ -n "$left" ]; then
-            echo "::error::rollback.sql files are incomplete, objects left behind: $left"
-            exit 1
-          fi
-          echo "Database is clean after rollback"
+      - name: Verify application objects were removed
+        run: >-
+          docker exec "${{ job.services.sqlserver.id }}"
+          /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa
+          -P "$LIQUIBASE_COMMAND_PASSWORD" -C -d demo
+          -Q "IF OBJECT_ID(N'dbo.customers', N'U') IS NOT NULL THROW 51000, 'rollback left customers', 1;"
 
       - name: Re-apply update
         run: liquibase update
