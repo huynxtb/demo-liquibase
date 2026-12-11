@@ -1,0 +1,18 @@
+databaseChangeLog:
+  - changeSet:
+      id: release-1.0.0
+      author: demo
+      changes:
+        - tagDatabase:
+            tag: release-1.0.0
+        - sqlFile:
+            path: ../schema-changes/release-1.0.0/0001_create_customers.sql
+            relativeToChangelogFile: true
+            dbms: mssql
+            splitStatements: false
+      rollback:
+        - sqlFile:
+            path: ../schema-changes/release-1.0.0/rollback.sql
+            relativeToChangelogFile: true
+            dbms: mssql
+            splitStatements: true

@@ -1,221 +1,154 @@
 # Demo DB Migration (Liquibase)
 
-Liquibase changeset repo for the demo Order Service database (MySQL 8).
-Migrations run on GitHub-hosted runners (`ubuntu-latest`), so the database
-must be reachable from the public internet.
+Liquibase migrations for the demo Order Service database on SQL Server 2022.
+GitHub Actions deploys from hosted runners, so each target SQL Server must be
+reachable from GitHub-hosted runners or the workflow must use a self-hosted
+runner inside its network.
 
-**Branch = environment.** Pushing to `dev`, `uat` or `main` migrates the
-matching database automatically. Promotion is a merge: `dev → uat → main`.
+**Branch = environment.** Pushing to `dev`, `uat`, or `main` deploys to that
+branch's database. Promotion remains `dev -> uat -> main`.
 
-| Branch | GitHub Environment | Database   |
-|--------|--------------------|------------|
-| `dev`  | `dev`              | `demoDev` |
-| `uat`  | `uat`              | `demoUat` |
-| `main` | `prd`              | `demoProd` |
+| Branch | GitHub Environment | SQL Server database |
+|---|---|---|
+| `dev` | `dev` | `demoDev` |
+| `uat` | `uat` | `demoUat` |
+| `main` | `prd` | `demoProd` |
 
-## Project Structure
+## Repository layout
 
-```
+```text
 .
-├── changes/
+├── schema-changes/                 # release SQL for tables, columns, indexes, FKs, data
 │   └── release-1.0.0/
-│       ├── 0001_create_customers.sql
-│       └── rollback.sql
-├── .github/workflows/
-│   ├── migrate.yml             # push to dev|uat|main -> migrate that environment
-│   ├── run-migration.yml       # reusable job: validate, preview, update/rollback, history
-│   └── pr-check.yml            # PR: update -> rollback -> update on a throwaway MySQL
-├── changelog.yaml              # ONE changelog for every environment
-├── docker-compose.yml          # Local MySQL for development
-└── liquibase.properties        # Local CLI defaults (changelog file, log level)
+├── schema-changelogs/              # one YAML changelog per schema release
+├── database-objects/               # canonical procedure/function/view SQL
+├── database-object-changelogs/     # runOnChange YAML per object
+├── changelog.yaml                  # master; includes schema releases before objects
+├── docker-compose.yml              # local SQL Server 2022
+└── .github/workflows/
 ```
 
-In MySQL a schema *is* a database, so each environment is its own database on
-the server (`demoDev`, `demoUat`, `demoProd`) and is selected purely by the
-JDBC URL. The SQL files use plain object names and contain nothing environment
-specific. The databases themselves are created by infrastructure, not by the
-changelog.
+`schema-changes/` holds append-only SQL migrations for schema and data changes.
+Its matching Liquibase YAML lives in `schema-changelogs/`; the root
+`changelog.yaml` is the sole entry point and explicitly lists release YAML files
+in dependency order. Keep procedure, function, and view definitions canonical
+under `database-objects/`. Their YAML changelogs are included after all schema
+releases.
 
-MySQL DDL is **not transactional**: a changeset that fails half-way leaves the
-earlier statements applied. The SQL files are therefore idempotent where MySQL
-allows it (`CREATE TABLE IF NOT EXISTS`, `DROP ... IF EXISTS`, `INSERT IGNORE`,
-`CREATE OR REPLACE VIEW`). `ALTER TABLE ... ADD COLUMN` has no `IF NOT EXISTS`
-in MySQL, so those changesets rely on Liquibase running each changeset exactly
-once; if one fails half-way, fix the database by hand before re-running.
+Each SQL Server environment is a separate database selected by the JDBC URL.
+Create the databases and migration logins through infrastructure. This repo
+does not create production databases or configure SQL Server.
 
-## Configuration
+## SQL Server connection and JDBC driver
 
-Liquibase reads every setting from `LIQUIBASE_COMMAND_*` environment variables,
-so no connection details live in the repo.
+The workflows use Liquibase 4.33.0, Java 17, and SQL Server 2022 for PR checks.
+Liquibase 4.33 includes the Microsoft SQL Server JDBC driver.
 
-| Variable                           | Description                                           | Example                                                   |
-|------------------------------------|-------------------------------------------------------|-----------------------------------------------------------|
-| `LIQUIBASE_COMMAND_URL`            | JDBC connection string (database = environment)       | `jdbc:mysql://194.233.83.104:3306/demoDev` |
-| `LIQUIBASE_COMMAND_USERNAME`       | Database username                                     | `migrator`                                                |
-| `LIQUIBASE_COMMAND_PASSWORD`       | Database password                                     | `*****`                                                   |
-| `LIQUIBASE_COMMAND_CHANGELOG_FILE` | Changelog to run (also set in `liquibase.properties`) | `changelog.yaml`                                          |
-| `LIQUIBASE_CLASSPATH`              | Path to the MySQL JDBC driver jar (see below)         | `/tmp/mysql-connector-j-9.7.0.jar`                        |
+Set these GitHub Environment values for `dev`, `uat`, and `prd`:
 
-### MySQL JDBC driver
+| Kind | Name | Example |
+|---|---|---|
+| variable | `LIQUIBASE_COMMAND_URL` | `jdbc:sqlserver://db.example.com:1433;databaseName=demoDev;encrypt=true;trustServerCertificate=false;` |
+| variable | `LIQUIBASE_COMMAND_USERNAME` | migration login |
+| secret | `LIQUIBASE_COMMAND_PASSWORD` | migration password |
 
-Liquibase does not bundle MySQL Connector/J (GPL licence). The workflows
-download it from Maven Central and point Liquibase at it through
-`LIQUIBASE_CLASSPATH`. Locally do the same once:
+Use `databaseName=demoUat` or `databaseName=demoProd` in the other environments.
+The migration login needs permission to create/alter schema objects, procedures,
+functions, and views. Keep TLS certificate validation enabled for shared and
+production databases.
 
-```bash
-curl -fsSL -o mysql-connector-j-9.7.0.jar \
-  https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/9.7.0/mysql-connector-j-9.7.0.jar
-export LIQUIBASE_CLASSPATH="$PWD/mysql-connector-j-9.7.0.jar"
-```
+`changelog.yaml` remains the configured Liquibase master file. Credentials are
+read from `LIQUIBASE_COMMAND_*` environment variables; no shared credentials
+belong in this repository.
 
-### GitHub Environments (one-time setup)
+## Local development
 
-Create three GitHub Environments named `dev`, `uat`, `prd` and set on each:
+Set a strong local password that satisfies SQL Server's password policy, then
+start SQL Server 2022 and create the local `demo` database:
 
-| Kind     | Name                         | Value                                                      |
-|----------|------------------------------|------------------------------------------------------------|
-| variable | `LIQUIBASE_COMMAND_URL`      | `jdbc:mysql://<host>:3306/demoDev / demoUat / demoProd`     |
-| variable | `LIQUIBASE_COMMAND_USERNAME` | migration user                                             |
-| secret   | `LIQUIBASE_COMMAND_PASSWORD` | database password                                          |
-
-Add *required reviewers* on the `prd` environment to get a manual approval gate
-before production migrations. The workflow fails fast with a clear message if
-any of these is missing.
-
-## Local Development
-
-```bash
-docker compose up -d        # MySQL on localhost:3307 (set MYSQL_PORT to change)
-
-export LIQUIBASE_COMMAND_URL="jdbc:mysql://localhost:3307/demo"
-export LIQUIBASE_COMMAND_USERNAME="demo"
-export LIQUIBASE_COMMAND_PASSWORD="demo"
-export LIQUIBASE_CLASSPATH="$PWD/mysql-connector-j-9.7.0.jar"   # see "MySQL JDBC driver"
-
+```powershell
+$env:MSSQL_SA_PASSWORD = 'Local_StrongPass1!'
+docker compose up -d --wait
+docker exec demo-liquibase-sqlserver /opt/mssql-tools18/bin/sqlcmd `
+  -S localhost -U sa -P $env:MSSQL_SA_PASSWORD -C -Q 'CREATE DATABASE demo'
+$env:LIQUIBASE_COMMAND_URL = 'jdbc:sqlserver://localhost:1433;databaseName=demo;encrypt=true;trustServerCertificate=true;'
+$env:LIQUIBASE_COMMAND_USERNAME = 'sa'
+$env:LIQUIBASE_COMMAND_PASSWORD = $env:MSSQL_SA_PASSWORD
 liquibase validate
 liquibase status --verbose
 liquibase update
 liquibase history
 ```
 
-Apply up to a specific release only:
+Local `trustServerCertificate=true` is for the container's self-signed
+certificate only. Do not copy it into production environment URLs.
 
-```bash
-liquibase update-to-tag --tag=release-1.0.0
-```
+## Add a schema release
 
-Roll back to a release (undoes everything after that tag):
+1. Add immutable SQL under `schema-changes/release-1.1.0/`, for example
+   `0001_add_customer_email_index.sql` and `rollback.sql`.
+2. Add `schema-changelogs/release-1.1.0.yaml`:
 
-```bash
-liquibase rollback --tag=release-1.0.0
-```
-
-Without a local Liquibase install, use the official image and mount the driver:
-
-```bash
-docker run --rm --network demo-liquibase-main_default \
-  -v "$PWD":/liquibase/changelog -w /liquibase/changelog \
-  -v "$PWD/mysql-connector-j-9.7.0.jar":/liquibase/lib/mysql-connector-j.jar \
-  -e LIQUIBASE_COMMAND_URL="jdbc:mysql://mysql:3306/demo" \
-  -e LIQUIBASE_COMMAND_USERNAME=demo -e LIQUIBASE_COMMAND_PASSWORD=demo \
-  liquibase/liquibase:4.33 --changelog-file=changelog.yaml update
-```
-
-## CI/CD Pipeline
-
-### Pull request check (`pr-check.yml`)
-
-Every PR into `dev`, `uat` or `main` that touches `changelog.yaml` or
-`changes/**` runs on a GitHub-hosted runner with a throwaway MySQL 8.4 service:
-
-1. `validate`
-2. `tag baseline` on the empty database, then `update`
-3. `rollback --tag=baseline` and check the database is empty again
-4. `update` once more
-
-This catches missing SQL files, broken SQL and rollbacks that do not undo their
-change, before anything reaches a real database.
-
-### Migration (`migrate.yml` → `run-migration.yml`)
-
-A push to `dev`, `uat` or `main` (changelog, `changes/**` or the workflow files)
-runs the reusable job against the branch's GitHub Environment:
-
-1. Check the environment is fully configured.
-2. `validate` and `status --verbose`.
-3. `update-sql` (preview), then `update` to the head of the changelog.
-4. `history`.
-
-One migration runs at a time per branch (`concurrency` group); a running one is
-never cancelled.
-
-**Re-run / rollback:** open *Actions → Migrate database → Run workflow*, pick
-the branch (which picks the environment), and either leave `rollback_tag` empty
-to re-run the update or set it to a Liquibase tag (e.g. `release-1.0.0`) to roll
-that environment back to it. The job previews the SQL with `rollback-sql`
-before applying `rollback --tag`.
-
-### Switching to a self-hosted runner
-
-The runner is a single input of the reusable job, `runner` in
-`.github/workflows/run-migration.yml` (default `ubuntu-latest`). To migrate
-from a self-hosted runner (for example one that sits inside the database's
-private network), pass the runner label from `migrate.yml`:
-
-```yaml
-jobs:
-  migrate:
-    uses: ./.github/workflows/run-migration.yml
-    with:
-      environment: ${{ github.ref_name == 'main' && 'prd' || github.ref_name }}
-      rollback_tag: ${{ inputs.rollback_tag || '' }}
-      runner: aks-runners        # label of your self-hosted runner / runner group
-    secrets: inherit
-```
-
-Or change the `default:` of the `runner` input in `run-migration.yml` so every
-caller uses it. Nothing else depends on the runner type: Java, Liquibase and the
-JDBC driver are installed by the job itself, so the self-hosted runner only
-needs network access to the database and to Maven Central / GitHub.
-
-`pr-check.yml` is independent and always runs on `ubuntu-latest` because it
-uses its own throwaway MySQL service container.
-
-## Adding a New Release
-
-1. Branch off `dev`, create the release folder and SQL files (plain object
-   names, no database prefix):
-   ```
-   changes/release-1.1.0/
-   ├── 0001_add_new_column.sql
-   └── rollback.sql
-   ```
-
-2. Append a `changeSet` to `changelog.yaml`:
    ```yaml
-   - changeSet:
-       id: release-1.1.0
-       author: demo
-       changes:
-         - tagDatabase:
-             tag: release-1.1.0
-         - sqlFile:
-             path: changes/release-1.1.0/0001_add_new_column.sql
-             dbms: mysql
-             endDelimiter: ";"
-             splitStatements: "true"
-       rollback:
-         - sqlFile:
-             path: changes/release-1.1.0/rollback.sql
-             dbms: mysql
-             endDelimiter: ";"
-             splitStatements: "true"
+   databaseChangeLog:
+     - changeSet:
+         id: release-1.1.0
+         author: demo
+         changes:
+           - tagDatabase:
+               tag: release-1.1.0
+           - sqlFile:
+               path: ../schema-changes/release-1.1.0/0001_add_customer_email_index.sql
+               relativeToChangelogFile: true
+               dbms: mssql
+               splitStatements: true
+         rollback:
+           - sqlFile:
+               path: ../schema-changes/release-1.1.0/rollback.sql
+               relativeToChangelogFile: true
+               dbms: mssql
+               splitStatements: true
    ```
 
-3. Open a PR into `dev`. The PR check must pass. Merge → dev is migrated.
+3. Add an explicit include for that YAML in `changelog.yaml` after its
+   prerequisite releases and before object changelogs.
+4. Do not edit a changeset after it has been applied to a shared environment;
+   add a new release and coordinate dependent object changes in the same PR.
 
-4. Promote with PRs `dev → uat` and `uat → main`. Each merge migrates the
-   corresponding environment.
+Schema, index, and foreign key changes belong in release-based changelogs.
+Use SQL Server T-SQL in `.sql` files. Never put SQLCMD `GO` batch separators
+inside Liquibase SQL files.
 
-5. **Never modify** an existing changeset. Fix forward with a new release, or
-   roll back with *Run workflow* + `rollback_tag`.
+## Add or update database objects
+
+Database procedures, functions, and views will be added in a later release.
+
+When adding database objects in a later release, use one canonical definition
+and one `runOnChange` changeset per object. SQL Server supports `CREATE OR ALTER`
+for procedures, functions, and views. Send each definition as one statement
+with `splitStatements: false`; do not add `GO`.
+
+To change an object, edit only its canonical `.sql` file. Liquibase
+`runOnChange` reruns that object's changeset when the checksum changes and leaves
+unchanged objects alone. To recover, restore the prior SQL from Git and deploy
+normally; this is a forward deployment, not historical object rollback.
+
+## CI/CD and rollback
+
+PR checks use a disposable SQL Server 2022 container and run Liquibase
+`validate`, object convention validation, `update`, rollback to the baseline,
+and `update` again. Deployment remains branch mapped: `dev -> dev`, `uat -> uat`,
+and `main -> prd`. One update runs at a time per branch. Configure required
+reviewers on the `prd` GitHub Environment as before.
+
+Before a requested rollback, the deployment workflow exports the target database
+to a `.bacpac` with SqlPackage and uploads it as a 30-day artifact. Restore is a
+separate import operation (for example with SqlPackage Import) and should be
+performed against an explicitly chosen database after review. Schema rollback
+can drop data; prefer fixing forward in production.
+
+The master changelog and SQL dialect have changed from MySQL to SQL Server.
+Changing the GitHub URLs does not migrate existing MySQL data or Liquibase
+history. Provision the SQL Server databases and plan any required data transfer
+and application connection-string cutover separately before enabling branch
+deployments against them.
