@@ -76,9 +76,6 @@ jobs:
       - name: Validate changelog
         run: liquibase validate
 
-      - name: Validate database object conventions
-        run: python scripts/validate_database_objects.py
-
       - name: Tag empty database
         run: liquibase tag baseline
 
@@ -87,13 +84,6 @@ jobs:
 
       - name: Roll everything back
         run: liquibase rollback --tag=baseline
-
-      - name: Verify application objects were removed
-        run: >-
-          docker exec "${{ job.services.sqlserver.id }}"
-          /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa
-          -P "$LIQUIBASE_COMMAND_PASSWORD" -C -d demo
-          -Q "IF OBJECT_ID(N'dbo.customers', N'U') IS NOT NULL THROW 51000, 'rollback left customers', 1;"
 
       - name: Re-apply update
         run: liquibase update

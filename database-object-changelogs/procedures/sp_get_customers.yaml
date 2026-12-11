@@ -1,0 +1,15 @@
+databaseChangeLog:
+  - changeSet:
+      id: object-procedure-sp_get_customers
+      author: database-team
+      runOnChange: true
+      changes:
+        - sqlFile:
+            path: ../../database-objects/procedures/sp_get_customers.sql
+            relativeToChangelogFile: true
+            splitStatements: false
+      rollback:
+        - sqlFile:
+            path: ../../database-objects/procedures/rollback_sp_get_customers.sql
+            relativeToChangelogFile: true
+            splitStatements: false

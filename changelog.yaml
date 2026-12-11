@@ -5,4 +5,7 @@ databaseChangeLog:
       file: schema-changelogs/release-1.0.0.yaml
       relativeToChangelogFile: true
 
-  # Database objects will be added in a later release.
+  # SQL Server object changelogs follow schema changes.
+  - include:
+      file: database-object-changelogs/procedures/sp_get_customers.yaml
+      relativeToChangelogFile: true
