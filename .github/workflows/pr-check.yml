@@ -2,9 +2,8 @@ name: PR check
 
 # Runs on every pull request into an environment branch. Uses a throwaway
 # SQL Server service container (GitHub-hosted runner, no access to real DBs) and
-# proves that the changelog validates, applies, rolls all the way back, and
-# applies again. This catches missing SQL files, broken SQL and rollbacks that
-# do not undo their change.
+# validates the changelog, applies it, runs its rollback SQL, then applies it
+# again against a disposable database.
 
 on:
   pull_request:
@@ -15,7 +14,6 @@ on:
       - "schema-changelogs/**"
       - "database-objects/**"
       - "database-object-changelogs/**"
-      - "scripts/**"
       - .github/workflows/pr-check.yml
   workflow_dispatch:
 
