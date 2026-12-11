@@ -121,12 +121,14 @@ inside Liquibase SQL files.
 
 ## Add or update database objects
 
-Database procedures, functions, and views will be added in a later release.
+The sample procedure lists customers from the migration-created table:
+`database-objects/procedures/sp_get_customers.sql`, managed by
+`database-object-changelogs/procedures/sp_get_customers.yaml`.
 
-When adding database objects in a later release, use one canonical definition
-and one `runOnChange` changeset per object. SQL Server supports `CREATE OR ALTER`
-for procedures, functions, and views. Send each definition as one statement
-with `splitStatements: false`; do not add `GO`.
+Use one canonical definition and one `runOnChange` changeset per database
+object. SQL Server supports `CREATE OR ALTER` for procedures, functions, and
+views. Send each definition as one statement with `splitStatements: false`; do
+not add `GO`.
 
 To change an object, edit only its canonical `.sql` file. Liquibase
 `runOnChange` reruns that object's changeset when the checksum changes and leaves
@@ -136,10 +138,10 @@ normally; this is a forward deployment, not historical object rollback.
 ## CI/CD and rollback
 
 PR checks use a disposable SQL Server 2022 container and run Liquibase
-`validate`, object convention validation, `update`, rollback to the baseline,
-and `update` again. Deployment remains branch mapped: `dev -> dev`, `uat -> uat`,
-and `main -> prd`. One update runs at a time per branch. Configure required
-reviewers on the `prd` GitHub Environment as before.
+`validate`, `update`, rollback to the baseline, and `update` again. Deployment
+remains branch mapped: `dev -> dev`, `uat -> uat`, and `main -> prd`. One update
+runs at a time per branch. Configure required reviewers on the `prd` GitHub
+Environment as before.
 
 Before a requested rollback, the deployment workflow exports the target database
 to a `.bacpac` with SqlPackage and uploads it as a 30-day artifact. Restore is a
