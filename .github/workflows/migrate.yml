@@ -16,7 +16,10 @@ on:
     branches: [dev, uat, main]
     paths:
       - changelog.yaml
-      - "changes/**"
+      - "schema-changes/**"
+      - "schema-changelogs/**"
+      - "database-objects/**"
+      - "database-object-changelogs/**"
       - .github/workflows/migrate.yml
       - .github/workflows/run-migration.yml
   workflow_dispatch:

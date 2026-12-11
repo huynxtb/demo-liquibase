@@ -1,22 +1,21 @@
-# Local MySQL for demo: docker compose up -d
+# Local SQL Server 2022 for Liquibase development.
 services:
-  mysql:
-    image: mysql:8.4
-    container_name: demo-liquibase-mysql
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: demo-liquibase-sqlserver
     environment:
-      MYSQL_DATABASE: demo
-      MYSQL_USER: demo
-      MYSQL_PASSWORD: demo
-      MYSQL_ROOT_PASSWORD: root
+      ACCEPT_EULA: Y
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-Local_StrongPass1!}
     ports:
-      - "${MYSQL_PORT:-3307}:3306"   # host port, override with MYSQL_PORT=3306
+      - "${MSSQL_PORT:-1433}:1433"
     volumes:
-      - mysqldata:/var/lib/mysql
+      - mssqldata:/var/opt/mssql
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-udemo", "-pdemo"]
-      interval: 5s
-      timeout: 3s
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '$$MSSQL_SA_PASSWORD' -C -Q 'SELECT 1' || exit 1"]
+      interval: 10s
+      timeout: 5s
       retries: 20
 
 volumes:
-  mysqldata:
+  mssqldata:

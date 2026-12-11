@@ -2,11 +2,11 @@ name: Run migration (reusable)
 
 # Reusable job: runs Liquibase against ONE GitHub Environment (dev | uat | prd).
 # Called by migrate.yml. Connection details come from the GitHub Environment:
-#   vars.LIQUIBASE_COMMAND_URL        -> jdbc:mysql://<host>:3306/demoDev / demoUat / demoProd
+#   vars.LIQUIBASE_COMMAND_URL        -> jdbc:sqlserver://<host>:1433;databaseName=demoDev (or demoUat / demoProd)
 #   vars.LIQUIBASE_COMMAND_USERNAME   -> migration user
 #   secrets.LIQUIBASE_COMMAND_PASSWORD
-# In MySQL a schema is a database, so the environment is fully selected by the
-# URL. Nothing environment-specific is hardcoded in this file.
+# The database is selected by the JDBC URL. Nothing environment-specific is
+# hardcoded in this file.
 
 on:
   workflow_call:
@@ -34,7 +34,6 @@ on:
 env:
   LIQUIBASE_VERSION: "4.33.0"
   JAVA_VERSION: "17"
-  MYSQL_CONNECTOR_VERSION: "9.7.0"
 
 jobs:
   liquibase:
@@ -93,12 +92,6 @@ jobs:
           version: ${{ env.LIQUIBASE_VERSION }}
           edition: oss
 
-      - name: Add MySQL JDBC driver
-        run: |
-          jar="$RUNNER_TEMP/mysql-connector-j-${MYSQL_CONNECTOR_VERSION}.jar"
-          curl -fsSL -o "$jar" "https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/${MYSQL_CONNECTOR_VERSION}/mysql-connector-j-${MYSQL_CONNECTOR_VERSION}.jar"
-          echo "LIQUIBASE_CLASSPATH=$jar" >> "$GITHUB_ENV"
-
       - name: Validate changelog
         run: liquibase validate
 
@@ -116,23 +109,30 @@ jobs:
 
       # ------------------------------------------------- backup before rollback
       # Rollback SQL can drop tables and the data in them. Dump the whole
-      # database first and keep it as a run artifact so the data can be
-      # restored by hand if the rollback turns out to be a mistake.
+      # database first as a BACPAC artifact so it can be imported again if the
+      # rollback turns out to be a mistake.
       - name: Backup database before rollback
         if: inputs.rollback_tag != '' || inputs.rollback_count != ''
         run: |
-          # jdbc:mysql://host:port/db?params -> host, port, db
-          rest="${LIQUIBASE_COMMAND_URL#jdbc:mysql://}"
-          hostport="${rest%%/*}"
-          db="${rest#*/}"; db="${db%%\?*}"
-          host="${hostport%%:*}"
-          port="${hostport#*:}"; [ "$port" = "$hostport" ] && port=3306
+          # jdbc:sqlserver://host[,port];databaseName=db;... -> host, port, db
+          rest="${LIQUIBASE_COMMAND_URL#jdbc:sqlserver://}"
+          server="${rest%%;*}"
+          host="${server%%,*}"
+          port="${server#*,}"; [ "$port" = "$server" ] && port=1433
+          db="$(printf '%s' "$rest" | sed -n 's/.*;databaseName=\([^;]*\).*/\1/ip')"
+          if [ -z "$db" ]; then echo "::error::LIQUIBASE_COMMAND_URL must include databaseName"; exit 1; fi
           stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-          file="backup-${{ inputs.environment }}-${db}-${stamp}.sql.gz"
-          MYSQL_PWD="$LIQUIBASE_COMMAND_PASSWORD" mysqldump \
-            --host="$host" --port="$port" --user="$LIQUIBASE_COMMAND_USERNAME" \
-            --single-transaction --routines --triggers --events --set-gtid-purged=OFF \
-            "$db" | gzip > "$file"
+          file="backup-${{ inputs.environment }}-${db}-${stamp}.bacpac"
+          escaped_password="$(printf '%s' "$LIQUIBASE_COMMAND_PASSWORD" | sed "s/'/''/g")"
+          sudo apt-get update
+          sudo apt-get install -y libunwind8
+          curl -fsSL https://aka.ms/sqlpackage-linux -o "$RUNNER_TEMP/sqlpackage.zip"
+          mkdir -p "$RUNNER_TEMP/sqlpackage"
+          unzip -q "$RUNNER_TEMP/sqlpackage.zip" -d "$RUNNER_TEMP/sqlpackage"
+          chmod +x "$RUNNER_TEMP/sqlpackage/sqlpackage"
+          "$RUNNER_TEMP/sqlpackage/sqlpackage" /Action:Export \
+            /SourceConnectionString:"Server=tcp:${host},${port};Initial Catalog=${db};User ID=${LIQUIBASE_COMMAND_USERNAME};Password='${escaped_password}';Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;" \
+            /TargetFile:"$file"
           ls -lh "$file"
           echo "BACKUP_FILE=$file" >> "$GITHUB_ENV"
 
