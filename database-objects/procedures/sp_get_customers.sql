@@ -3,7 +3,7 @@ AS
 BEGIN
     SET NOCOUNT ON;
 
-    SELECT customer_id, name, email, created_at
+    SELECT id, code, full_name
     FROM dbo.customers
-    ORDER BY customer_id;
+    ORDER BY id;
 END;
